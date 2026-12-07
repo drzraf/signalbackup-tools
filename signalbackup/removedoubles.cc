@@ -81,17 +81,25 @@ void SignalBackup::removeDoubles(long long int milliseconds)
       removed_total += removed_this_tread;
     }
 
+    // When two copies of the same message are present (for example after merging the
+    // backups of a primary device and a linked device), the attachment data may be
+    // available for one copy but not for the other. Count the attachments for which
+    // the actual data is present, so the most complete copy can be kept.
+    std::string numavailable("0 AS numavailable");
+    if (d_database.tableContainsColumn(d_part_table, d_part_pending))
+      numavailable = "IFNULL(SUM(CASE WHEN " + d_part_table + "." + d_part_pending + " IS 0 THEN 1 ELSE 0 END), 0) AS numavailable";
+
     //SqliteDB::QueryResults todelete;
     if (!d_database.exec("WITH messages_with_attachmentsize AS "
                          "("
-                         "  SELECT " + d_mms_table + "._id, " + d_mms_recipient_id + ", thread_id, " + d_mms_date_sent + ", " + d_mms_type + ", body, IFNULL(COUNT(data_size), 0) AS numattachments, IFNULL(SUM(data_size), 0) AS totalfilesize FROM " + d_mms_table +
+                         "  SELECT " + d_mms_table + "._id, " + d_mms_recipient_id + ", thread_id, " + d_mms_date_sent + ", " + d_mms_type + ", body, IFNULL(COUNT(data_size), 0) AS numattachments, IFNULL(SUM(data_size), 0) AS totalfilesize, " + numavailable + " FROM " + d_mms_table +
                          "    LEFT JOIN " + d_part_table + " ON " + d_part_mid + " IS " + d_mms_table + "._id"
                          "    WHERE thread_id = ?"
                          "    GROUP BY " + d_mms_table + "._id, " + d_mms_recipient_id + ", thread_id, " + d_mms_date_sent + ", " + d_mms_type + ", body"
                          "), "
                          "candidates AS "
                          "("
-                         "  SELECT M._id, M." + d_mms_recipient_id + ", M.thread_id, M." + d_mms_date_sent + ", M." + d_mms_type + ", M.body, M.numattachments, M.totalfilesize FROM"
+                         "  SELECT M._id, M." + d_mms_recipient_id + ", M.thread_id, M." + d_mms_date_sent + ", M." + d_mms_type + ", M.body, M.numattachments, M.totalfilesize, M.numavailable FROM"
                          "  ("
                          "    SELECT _id, " + d_mms_recipient_id + ", thread_id, " + d_mms_date_sent + ", " + d_mms_type + ", body, numattachments, totalfilesize FROM messages_with_attachmentsize"
                          "    GROUP BY " + d_mms_recipient_id + ", thread_id, " + d_mms_type + ", COALESCE(body, ''), numattachments, totalfilesize"
@@ -107,16 +115,20 @@ void SignalBackup::removeDoubles(long long int milliseconds)
                          "),"
                          "to_delete AS "
                          "("
-                         "  SELECT _id FROM candidates C WHERE "
-                         "  _id < "
+                         // delete a candidate when another candidate (same body/sender/type/attachments,
+                         // sent within the given number of milliseconds) is 'better': that is, it has
+                         // more attachment data available, or, when that is equal, a higher _id.
+                         "  SELECT C._id FROM candidates C WHERE EXISTS "
                          "  ("
-                         "    SELECT max(_id) FROM candidates WHERE "
-                         "      COALESCE(body, '') = COALESCE(C.body, '') AND "
-                         "      numattachments = C.numattachments AND"
-                         "      totalfilesize = C.totalfilesize AND"
-                         "      " + d_mms_recipient_id + " = C." + d_mms_recipient_id + " AND "
-                         "      " + d_mms_type + " = C." + d_mms_type + " AND"
-                         "      ABS(" + d_mms_date_sent + " - C." + d_mms_date_sent + ") <= ?"
+                         "    SELECT 1 FROM candidates O WHERE "
+                         "      COALESCE(O.body, '') = COALESCE(C.body, '') AND "
+                         "      O.numattachments = C.numattachments AND"
+                         "      O.totalfilesize = C.totalfilesize AND"
+                         "      O." + d_mms_recipient_id + " = C." + d_mms_recipient_id + " AND "
+                         "      O." + d_mms_type + " = C." + d_mms_type + " AND"
+                         "      ABS(O." + d_mms_date_sent + " - C." + d_mms_date_sent + ") <= ? AND"
+                         "      (O.numavailable > C.numavailable OR"
+                         "       (O.numavailable = C.numavailable AND O._id > C._id))"
                          "  )"
                          ") "
                          //" SELECT _id FROM to_delete", {tid, milliseconds}, &todelete))
